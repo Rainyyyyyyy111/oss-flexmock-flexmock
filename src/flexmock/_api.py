@@ -163,7 +163,8 @@ class Mock:
         if not inspect.isclass(obj) and hasattr(obj, "__dict__") and name not in obj.__dict__:
             if name in DEFAULT_CLASS_ATTRIBUTES:
                 return False  # avoid false positives for things like __call__
-            return hasattr(obj.__class__, name)
+            if hasattr(obj.__class__, name):
+                return True
         return hasattr(obj, name)
 
     def should_call(self, name: str) -> "Expectation":
@@ -1295,7 +1296,10 @@ class Expectation:
                 # name may be unicode but pypy demands dict keys to be str
                 name = str(self._name)
                 if hasattr(_mock, "__dict__") and name in _mock.__dict__ and self._local_override:
-                    delattr(_mock, name)
+                    if isinstance(_mock.__dict__, dict):
+                        del _mock.__dict__[name]
+                    else:
+                        delattr(_mock, name)
                 elif (
                     hasattr(_mock, "__dict__")
                     and name in _mock.__dict__
@@ -1506,7 +1510,7 @@ def _isproperty(obj: Any, name: str) -> bool:
     if isinstance(obj, Mock):
         return False
     if not inspect.isclass(obj) and hasattr(obj, "__dict__") and name not in obj.__dict__:
-        attr = getattr(obj.__class__, name)
+        attr = getattr(obj.__class__, name, None)
         if isinstance(attr, property):
             return True
     elif inspect.isclass(obj):
