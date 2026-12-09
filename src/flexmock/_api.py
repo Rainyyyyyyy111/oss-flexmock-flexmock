@@ -5,7 +5,7 @@ import inspect
 import re
 import sys
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from types import BuiltinMethodType, TracebackType
 from typing import Any, NoReturn
 
@@ -251,13 +251,16 @@ class Mock:
         if saved_expectations:
             # If there is already an expectation for the same name, get the
             # original object from the FIRST saved expectation.
-            return Expectation(
+            first = saved_expectations[0]
+            expectation = Expectation(
                 self._object,
                 name=name,
                 return_value=return_value,
-                original=saved_expectations[0].__dict__.get("_original"),
-                method_type=saved_expectations[0].__dict__.get("_method_type"),
+                original=first.__dict__.get("_original"),
+                method_type=first._method_type,
             )
+            expectation._original_function = first._original_function
+            return expectation
         return Expectation(self._object, name=name, return_value=return_value)
 
     def _create_placeholder_mock_for_proper_teardown(
@@ -270,12 +273,13 @@ class Mock:
         FlexmockContainer.add_expectation(mock, expectation)
 
     def _update_method(self, expectation: "Expectation", name: str) -> None:
-        method_instance = self._create_mock_method(name)
         if self._hasattr(self._object, name) and not hasattr(expectation, "_original"):
             expectation._update_original(name, self._object)
             expectation._method_type = self._get_method_type(name, expectation._original)
             if expectation._method_type in SPECIAL_METHODS:
                 expectation._original_function = getattr(self._object, name)
+        original = expectation._original_function or getattr(expectation, "_original", None)
+        method_instance = self._create_mock_method(name, inspect.iscoroutinefunction(original))
         if not inspect.isclass(self._object) or expectation._method_type in SPECIAL_METHODS:
             method_instance = types.MethodType(method_instance, self._object)
         expectation._local_override = _setattr(self._object, name, method_instance)
@@ -378,7 +382,7 @@ class Mock:
             setattr(obj, new_name, original)
             self._create_placeholder_mock_for_proper_teardown(obj, name, original)
 
-    def _create_mock_method(self, name: str) -> Callable[..., Any]:
+    def _create_mock_method(self, name: str, is_async: bool) -> Callable[..., Any]:
         def _handle_exception_matching(expectation: Expectation) -> None:
             # pylint: disable=misplaced-bare-raise
             return_values = expectation._return_values
@@ -443,7 +447,6 @@ class Mock:
         def pass_thru(
             expectation: Expectation, runtime_self: Any, *kargs: Any, **kwargs: Any
         ) -> Any:
-            return_values = None
             try:
                 original = expectation._original
                 _mock = expectation._mock
@@ -457,6 +460,18 @@ class Mock:
                     return_values = original(*kargs, **kwargs)
             except Exception:
                 return _handle_exception_matching(expectation)
+            if is_async:
+                return verify_async_return(expectation, return_values)
+            return verify_return(expectation, return_values)
+
+        async def verify_async_return(expectation: Expectation, result: Awaitable[Any]) -> Any:
+            try:
+                value = await result
+            except Exception:
+                return _handle_exception_matching(expectation)
+            return verify_return(expectation, value)
+
+        def verify_return(expectation: Expectation, return_values: Any) -> Any:
             expected_values = expectation._return_values
             if expected_values and not match_return_values(expected_values[0].value, return_values):
                 expected_value = expected_values[0].value
@@ -522,6 +537,15 @@ class Mock:
                 )
             raise MethodSignatureError(error_msg)
 
+        if is_async:
+
+            async def async_mock_method(runtime_self: Any, *kargs: Any, **kwargs: Any) -> Any:
+                result = mock_method(runtime_self, *kargs, **kwargs)
+                if inspect.isawaitable(result):
+                    return await result
+                return result
+
+            return async_mock_method
         return mock_method
 
 
